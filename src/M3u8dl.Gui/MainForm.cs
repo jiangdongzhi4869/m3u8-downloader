@@ -74,6 +74,10 @@ public class MainForm : Form
         _content.BackColor = Theme.Canvas;
         Controls.Add(_content);
 
+        try { Directory.CreateDirectory(DefaultDownloadDir()); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+
         BuildLayout();
         WireEvents();
         ApplyAppIcon();
@@ -635,9 +639,9 @@ public class MainForm : Form
         bool canRemux = contentExt == "ts" && Ffmpeg.Find() is not null;
         string ext = canRemux ? "mp4" : contentExt;
 
-        // 默认下载到软件所在目录；分片缓存（<文件名>.parts）也跟着放在同一目录
-        string dir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-        if (dir.Length == 0) dir = Directory.GetCurrentDirectory();
+        // 默认下载到软件目录下的 downloader 文件夹；分片缓存（<文件名>.parts）跟着放在同一目录
+        string dir = DefaultDownloadDir();
+        Directory.CreateDirectory(dir);
 
         SetOutputText(Path.Combine(dir, Util.GuessName(_baseUrl) + "." + ext), auto: true);
     }
@@ -664,6 +668,9 @@ public class MainForm : Form
 
         SetOutputText(dlg.FileName, auto: false);
     }
+
+    private static string DefaultDownloadDir()
+        => Path.Combine(AppContext.BaseDirectory, "downloader");
 
     private static string SafeDir(string path)
     {

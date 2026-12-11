@@ -44,7 +44,7 @@ internal static class Program
             ("gzip 响应", GzipResponse),
             ("取消下载", Cancellation),
             ("GUI 窗体构造", GuiConstructs),
-            ("GUI 默认保存到软件目录", GuiDefaultOutputDir),
+            ("GUI 默认保存到 downloader", GuiDefaultOutputDir),
             ("输出路径规划", OutputPlanning),
             ("TS→MP4 转封装", RemuxToMp4),
             ("并发上限 128", ConcurrencyLimits),
@@ -657,7 +657,9 @@ internal static class Program
 
                 var output = (TextBox)GetPrivate(form, "_output")!;
                 string dir = Path.GetDirectoryName(output.Text.Trim()) ?? "";
-                Equal(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar), dir, "默认保存目录");
+                string expected = Path.Combine(AppContext.BaseDirectory, "downloader")
+                    .TrimEnd(Path.DirectorySeparatorChar);
+                Equal(expected, dir, "默认保存目录");
                 Check(Path.GetFileName(output.Text).StartsWith("demo", StringComparison.Ordinal), "默认文件名应来自地址");
             }
             catch (Exception e)
