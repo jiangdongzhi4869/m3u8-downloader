@@ -15,6 +15,7 @@ public sealed class DownloadJob : IDisposable
     private readonly IUiSink _ui;
     private readonly Fetcher _fetcher;
     private readonly bool _ownsFetcher;
+    private readonly KeyCache _keyCache;
 
     public DownloadJob(JobOptions opt, IUiSink ui, Fetcher? fetcher = null)
     {
@@ -23,6 +24,7 @@ public sealed class DownloadJob : IDisposable
         _ui = ui;
         _fetcher = fetcher ?? new Fetcher(opt);
         _ownsFetcher = fetcher is null;
+        _keyCache = new KeyCache(_fetcher);
     }
 
     public OutputPlan Plan(Playlist media, string baseUrl, string? output, bool outputExplicit)
@@ -34,54 +36,104 @@ public sealed class DownloadJob : IDisposable
         if (plan.Notice is not null) _ui.Line("  " + plan.Notice);
     }
 
-    /// <summary>建临时目录、校验续传指纹（含密钥内容）。列表或密钥变了就清空旧分片，避免拼出错误文件。</summary>
+    /// <summary>
+    /// 建临时目录、校验续传指纹（含密钥内容）。列表变了、或拉到的新密钥内容与旧记录不同就清空旧分片；
+    /// 密钥拉不到时降级为 URI/IV 指纹并保留旧记录，不阻断续传。
+    /// </summary>
     public async Task PrepareResumeAsync(IReadOnlyList<Part> parts, OutputPlan plan, CancellationToken ct)
     {
         Directory.CreateDirectory(plan.TempDir);
 
         string metaPath = Path.Combine(plan.TempDir, "fingerprint.txt");
-        string fingerprint = Fingerprint(parts) + await KeyFingerprintAsync(parts, ct).ConfigureAwait(false);
-
+        string baseHash = Fingerprint(parts);
+        string oldBase = "";
+        var oldKeys = new Dictionary<string, string>(StringComparer.Ordinal);
         if (File.Exists(metaPath))
+            ParseFingerprint(File.ReadAllText(metaPath, Encoding.UTF8), out oldBase, oldKeys);
+
+        Dictionary<string, string> newKeys = await KeyFingerprintAsync(parts, ct).ConfigureAwait(false);
+
+        bool stale = oldBase.Length > 0 && oldBase != baseHash;
+        if (!stale)
         {
-            string old = File.ReadAllText(metaPath, Encoding.UTF8).Trim();
-            if (old.Length > 0 && old != fingerprint)
+            foreach (var (uri, hash) in newKeys)
             {
-                _ui.Line("  临时目录与当前列表不一致，清空后重新下载");
-                foreach (string file in Directory.GetFiles(plan.TempDir))
+                if (oldKeys.TryGetValue(uri, out string? oldHash) && oldHash != hash)
                 {
-                    try { File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    stale = true;
+                    break;
                 }
             }
         }
 
-        File.WriteAllText(metaPath, fingerprint, new UTF8Encoding(false));
+        if (stale)
+        {
+            _ui.Line("  临时目录与当前列表不一致，清空后重新下载");
+            foreach (string file in Directory.GetFiles(plan.TempDir))
+            {
+                try { File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+            oldKeys.Clear();
+        }
+
+        // 本次没拉到内容的密钥保留旧记录：下次拉到后仍能发现内容轮换
+        foreach (var (uri, hash) in oldKeys)
+            newKeys.TryAdd(uri, hash);
+
+        File.WriteAllText(metaPath, FormatFingerprint(baseHash, newKeys), new UTF8Encoding(false));
     }
 
-    /// <summary>拉取所有密钥并计算内容指纹：即使密钥 URI/IV 不变、内容轮换也能发现。</summary>
-    private async Task<string> KeyFingerprintAsync(IReadOnlyList<Part> parts, CancellationToken ct)
+    /// <summary>预取密钥并计算内容哈希（回填共享缓存）；拉不到就降级，取消照常抛出。</summary>
+    private async Task<Dictionary<string, string>> KeyFingerprintAsync(IReadOnlyList<Part> parts, CancellationToken ct)
     {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
         var uris = parts
             .Where(p => p.Key is not null)
             .Select(p => p.Key!.Uri)
             .Distinct(StringComparer.Ordinal)
-            .OrderBy(u => u, StringComparer.Ordinal)
-            .ToList();
+            .OrderBy(u => u, StringComparer.Ordinal);
 
-        if (uris.Count == 0) return "";
-
-        var sb = new StringBuilder();
         foreach (string uri in uris)
         {
-            byte[] raw = (await _fetcher.GetAsync(uri, null, ct).ConfigureAwait(false)).Data;
-            byte[] key = raw.Length >= 16 ? raw[..16] : raw;
-            sb.Append('\n').Append(uri).Append('|').Append(Util.Sha1Hex(Convert.ToHexString(key)));
+            try
+            {
+                byte[] key = await _keyCache.GetAsync(uri, ct).ConfigureAwait(false);
+                result[uri] = Util.Sha1Hex(Convert.ToHexString(key));
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                _ui.Line($"  提示: 无法预取密钥 {Util.Truncate(uri, 80)}（{e.Message}），续传指纹退化为 URI/IV");
+            }
         }
+        return result;
+    }
+
+    private static void ParseFingerprint(string text, out string baseHash, Dictionary<string, string> keys)
+    {
+        string[] lines = text.Replace("\r\n", "\n").Trim().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        baseHash = lines.Length > 0 ? lines[0].Trim() : "";
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int sep = lines[i].LastIndexOf('|');
+            if (sep <= 0) continue;
+            keys[lines[i][..sep].Trim()] = lines[i][(sep + 1)..].Trim();
+        }
+    }
+
+    private static string FormatFingerprint(string baseHash, Dictionary<string, string> keys)
+    {
+        var sb = new StringBuilder(baseHash);
+        foreach (var (uri, hash) in keys.OrderBy(k => k.Key, StringComparer.Ordinal))
+            sb.Append('\n').Append(uri).Append('|').Append(hash);
         return sb.ToString();
     }
 
     public Task DownloadPartsAsync(IReadOnlyList<Part> parts, string tmpDir, CancellationToken ct)
-        => new Downloader(_opt, _fetcher, _ui).DownloadAsync(parts, tmpDir, ct);
+        => new Downloader(_opt, _fetcher, _ui, _keyCache).DownloadAsync(parts, tmpDir, ct);
 
     public async Task<JobResult> RunAsync(
         Playlist media, string baseUrl, string? output, bool outputExplicit, CancellationToken ct)

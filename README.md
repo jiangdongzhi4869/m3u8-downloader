@@ -60,7 +60,7 @@ dist\
 dotnet run -c Release --project tests/M3u8dl.Tests/M3u8dl.Tests.csproj
 ```
 
-自带本地 HTTP 服务器，覆盖：明文 / AES-128（含密钥轮换、序列 IV）/ fMP4 / BYTERANGE / MAP+BYTERANGE / 选流 / 重试 / 超时 / 慢速传输 / 续传 / 本地列表 / 302 重定向 / gzip / 取消 / 输出命名 / GUI 窗体构造 / TS→MP4 转封装。
+自带本地 HTTP 服务器，覆盖：明文 / AES-128（含密钥轮换、序列 IV、内容轮换、密钥缓存复用与预取失败降级续传）/ fMP4 / BYTERANGE（含 206）/ MAP+BYTERANGE / 选流 / 重试 / 超时 / 慢速传输 / 续传 / 本地列表 / 302 重定向 / gzip / 取消 / 输出命名 / GUI 窗体构造 / TS→MP4 转封装。
 
 转封装测试需要 ffmpeg：把 `dist` 加进 PATH 再跑，否则该项显示 SKIP。
 

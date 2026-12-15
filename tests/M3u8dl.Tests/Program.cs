@@ -28,6 +28,9 @@ internal static class Program
             ("AES 密钥轮换", KeyRotation),
             ("AES 序列 IV", SequenceIv),
             ("密钥内容轮换", KeyContentRotation),
+            ("密钥拉取失败可续传", KeyFetchFailureAllowsResume),
+            ("密钥每次运行只拉取一次", KeyFetchedOnce),
+            ("密钥预取取消不吞掉", KeyPrefetchCancellation),
             ("PNG 包裹 PES 拆包", PngPesExtraction),
             ("PNG 包裹 PES 端到端", PngPesPlaylist),
             ("解码健康检查", ValidationDetectsGarbage),
@@ -173,6 +176,134 @@ internal static class Program
             using var job = new DownloadJob(opt, new NullSink());
             JobResult r = await job.RunAsync(source.Playlist, source.BaseUrl, outPath, true, CancellationToken.None);
             Equal("TWO", await File.ReadAllTextAsync(r.FinalPath), "密钥内容轮换后应重新下载");
+        }
+    }
+
+    private static async Task KeyFetchFailureAllowsResume()
+    {
+        await using var server = new TestServer();
+        byte[] key = Enumerable.Repeat((byte)0x66, 16).ToArray();
+        byte[] iv = Enumerable.Range(1, 16).Select(i => (byte)i).ToArray();
+        byte[] cipher = Encrypt(Encoding.UTF8.GetBytes("RESUMED"), key, iv);
+        bool keyDown = false;
+
+        server.MapText("/kdown/index.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" +
+            $"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{Convert.ToHexString(iv)}\n" +
+            "#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n");
+        server.Map("/kdown/key.bin", ctx => keyDown
+            ? TestServer.WriteAsync(ctx, 500, Array.Empty<byte>(), "text/plain")
+            : TestServer.WriteAsync(ctx, 200, key, "application/octet-stream"));
+        server.MapBytes("/kdown/seg0.ts", cipher);
+
+        string dir = NewDir("keydown");
+        string outPath = Path.Combine(dir, "video.ts");
+        var opt = new JobOptions
+        {
+            Url = server.BaseUrl + "/kdown/index.m3u8",
+            Concurrency = 1,
+            Retries = 0,
+            Timeout = 5,
+            KeepTemp = true,
+        };
+
+        using (var fetcher = new Fetcher(opt))
+        {
+            PlaylistSource source = await PlaylistLoader.LoadRootAsync(fetcher, opt.Url, null, CancellationToken.None);
+            using var job = new DownloadJob(opt, new NullSink());
+            JobResult r = await job.RunAsync(source.Playlist, source.BaseUrl, outPath, true, CancellationToken.None);
+            Equal("RESUMED", await File.ReadAllTextAsync(r.FinalPath), "首次解密");
+        }
+
+        int keyHits = server.Hits("/kdown/key.bin");
+        int segHits = server.Hits("/kdown/seg0.ts");
+        keyDown = true;
+
+        using (var fetcher = new Fetcher(opt))
+        {
+            PlaylistSource source = await PlaylistLoader.LoadRootAsync(fetcher, opt.Url, null, CancellationToken.None);
+            using var job = new DownloadJob(opt, new NullSink());
+            JobResult r = await job.RunAsync(source.Playlist, source.BaseUrl, outPath, true, CancellationToken.None);
+            Equal("RESUMED", await File.ReadAllTextAsync(r.FinalPath), "密钥拉取失败时已有分片应能直接合并");
+        }
+
+        Equal(segHits, server.Hits("/kdown/seg0.ts"), "已有分片不应重新下载");
+        Check(server.Hits("/kdown/key.bin") > keyHits, "续传时仍应尝试预取密钥");
+    }
+
+    private static async Task KeyFetchedOnce()
+    {
+        await using var server = new TestServer();
+        byte[] key = Enumerable.Range(100, 16).Select(i => (byte)i).ToArray();
+        byte[] iv = Enumerable.Range(1, 16).Select(i => (byte)i).ToArray();
+
+        server.MapText("/once/index.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" +
+            $"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{Convert.ToHexString(iv)}\n" +
+            "#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n");
+        server.MapBytes("/once/key.bin", key);
+        server.MapBytes("/once/seg0.ts", Encrypt(Encoding.UTF8.GetBytes("AAA"), key, iv));
+        server.MapBytes("/once/seg1.ts", Encrypt(Encoding.UTF8.GetBytes("BBB"), key, iv));
+
+        string outPath = Path.Combine(NewDir("once"), "video.ts");
+        JobResult result = await DownloadAsync(server.BaseUrl + "/once/index.m3u8", outPath);
+
+        Equal("AAABBB", await File.ReadAllTextAsync(result.FinalPath), "解密内容");
+        Equal(1, server.Hits("/once/key.bin"), "指纹预取与解密阶段合计只应拉取一次密钥");
+    }
+
+    private static async Task KeyPrefetchCancellation()
+    {
+        await using var server = new TestServer();
+        byte[] key = Enumerable.Repeat((byte)0x77, 16).ToArray();
+        byte[] iv = Enumerable.Range(1, 16).Select(i => (byte)i).ToArray();
+        bool keySlow = false;
+
+        server.MapText("/kslow/index.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" +
+            $"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{Convert.ToHexString(iv)}\n" +
+            "#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n");
+        server.Map("/kslow/key.bin", async ctx =>
+        {
+            if (keySlow) await Task.Delay(4000);
+            await TestServer.WriteAsync(ctx, 200, key, "application/octet-stream");
+        });
+        server.MapBytes("/kslow/seg0.ts", Encrypt(Encoding.UTF8.GetBytes("CANCEL"), key, iv));
+
+        string outPath = Path.Combine(NewDir("kslow"), "video.ts");
+        var opt = new JobOptions
+        {
+            Url = server.BaseUrl + "/kslow/index.m3u8",
+            Concurrency = 1,
+            Retries = 0,
+            Timeout = 10,
+            KeepTemp = true,
+        };
+
+        using (var fetcher = new Fetcher(opt))
+        {
+            PlaylistSource source = await PlaylistLoader.LoadRootAsync(fetcher, opt.Url, null, CancellationToken.None);
+            using var job = new DownloadJob(opt, new NullSink());
+            JobResult r = await job.RunAsync(source.Playlist, source.BaseUrl, outPath, true, CancellationToken.None);
+            Equal("CANCEL", await File.ReadAllTextAsync(r.FinalPath), "首次解密");
+        }
+
+        keySlow = true;
+        using (var fetcher = new Fetcher(opt))
+        {
+            PlaylistSource source = await PlaylistLoader.LoadRootAsync(fetcher, opt.Url, null, CancellationToken.None);
+            using var job = new DownloadJob(opt, new NullSink());
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+            bool cancelled = false;
+            try
+            {
+                await job.RunAsync(source.Playlist, source.BaseUrl, outPath, true, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+            Check(cancelled, "密钥预取阶段取消应抛出 OperationCanceledException");
         }
     }
 

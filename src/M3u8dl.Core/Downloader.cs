@@ -9,14 +9,14 @@ public sealed class Downloader
     private readonly JobOptions _opt;
     private readonly Fetcher _fetcher;
     private readonly IUiSink _ui;
-    private readonly Dictionary<string, byte[]> _keys = new();
-    private readonly SemaphoreSlim _keyGate = new(1, 1);
+    private readonly KeyCache _keyCache;
 
-    public Downloader(JobOptions opt, Fetcher fetcher, IUiSink ui)
+    public Downloader(JobOptions opt, Fetcher fetcher, IUiSink ui, KeyCache keyCache)
     {
         _opt = opt;
         _fetcher = fetcher;
         _ui = ui;
+        _keyCache = keyCache;
     }
 
     public async Task DownloadAsync(IReadOnlyList<Part> parts, string tmpDir, CancellationToken ct)
@@ -154,7 +154,7 @@ public sealed class Downloader
             if (key.Method != "AES-128")
                 throw new UserError($"不支持的加密方式 {key.Method}");
 
-            byte[] keyBytes = await GetKeyAsync(key.Uri, ct).ConfigureAwait(false);
+            byte[] keyBytes = await _keyCache.GetAsync(key.Uri, ct).ConfigureAwait(false);
             byte[] iv = key.Iv ?? SequenceIv(part.Seq);
             data = AesCbc.Decrypt(data, keyBytes, iv);
         }
@@ -172,27 +172,6 @@ public sealed class Downloader
         {
             TryDelete(tmp);
             throw;
-        }
-    }
-
-    private async Task<byte[]> GetKeyAsync(string uri, CancellationToken ct)
-    {
-        await _keyGate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (_keys.TryGetValue(uri, out byte[]? cached)) return cached;
-
-            byte[] raw = (await _fetcher.GetAsync(uri, null, ct).ConfigureAwait(false)).Data;
-            if (raw.Length < 16)
-                throw new UserError($"密钥长度异常（{raw.Length} 字节），无法解密");
-
-            byte[] key = raw[..16];
-            _keys[uri] = key;
-            return key;
-        }
-        finally
-        {
-            _keyGate.Release();
         }
     }
 
