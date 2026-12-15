@@ -33,6 +33,8 @@ internal static class Program
             ("解码健康检查", ValidationDetectsGarbage),
             ("fMP4 初始化段", Fmp4WithInit),
             ("BYTERANGE 切片", ByteRangeSlices),
+            ("206 Range 分片拼接", Range206Slices),
+            ("206 Range 命中读取上限边界", Range206StartZero),
             ("主列表选流", MasterSelectsVariant),
             ("500 错误重试", RetryOnServerError),
             ("404 不重试", NotFoundNoRetry),
@@ -373,6 +375,47 @@ internal static class Program
         JobResult result = await DownloadAsync(server.BaseUrl + "/br/index.m3u8", outPath);
 
         Equal("AAAABBBBCCCC", await File.ReadAllTextAsync(result.FinalPath), "BYTERANGE 内容");
+    }
+
+    private static async Task Range206Slices()
+    {
+        await using var server = new TestServer();
+        byte[] file = Encoding.UTF8.GetBytes("AAAABBBBCCCC");
+        int ok206 = 0;
+
+        server.MapText("/r206/index.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" +
+            "#EXT-X-BYTERANGE:4@0\nall.ts\n" +
+            "#EXT-X-BYTERANGE:4@4\nall.ts\n" +
+            "#EXT-X-BYTERANGE:4@8\nall.ts\n" +
+            "#EXT-X-ENDLIST\n");
+        server.MapRange206("/r206/all.ts", file, () => Interlocked.Increment(ref ok206));
+
+        string outPath = Path.Combine(NewDir("r206"), "video.ts");
+        JobResult result = await DownloadAsync(server.BaseUrl + "/r206/index.m3u8", outPath);
+
+        Equal("AAAABBBBCCCC", await File.ReadAllTextAsync(result.FinalPath), "206 分片拼接内容");
+        Equal(3, server.Hits("/r206/all.ts"), "三个分片应各请求一次");
+        Equal(3, ok206, "三个分片都应走 206 响应");
+    }
+
+    private static async Task Range206StartZero()
+    {
+        await using var server = new TestServer();
+        byte[] file = Encoding.UTF8.GetBytes("0123456789");
+        int ok206 = 0;
+
+        server.MapText("/r206z/index.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" +
+            "#EXT-X-BYTERANGE:10@0\nall.ts\n#EXT-X-ENDLIST\n");
+        server.MapRange206("/r206z/all.ts", file, () => Interlocked.Increment(ref ok206));
+
+        string outPath = Path.Combine(NewDir("r206z"), "video.ts");
+        JobResult result = await DownloadAsync(server.BaseUrl + "/r206z/index.m3u8", outPath);
+
+        Equal("0123456789", await File.ReadAllTextAsync(result.FinalPath),
+            "S=0 时返回长度==readLimit，提前 break 不应截断数据");
+        Equal(1, ok206, "应走 206 响应");
     }
 
     private static async Task MasterSelectsVariant()
@@ -1027,6 +1070,44 @@ internal sealed class TestServer : IAsyncDisposable
 
     public void MapText(string path, string text, bool gzip = false)
         => Map(path, ctx => WriteAsync(ctx, 200, Encoding.UTF8.GetBytes(text), "application/vnd.apple.mpegurl", gzip));
+
+    /// <summary>模拟正确处理 Range 的服务器：返回 206 + Content-Range；on206 在每次返回 206 时调用。</summary>
+    public void MapRange206(string path, byte[] full, Action? on206 = null)
+    {
+        Map(path, async ctx =>
+        {
+            string? range = ctx.Request.Headers["Range"];
+            if (string.IsNullOrEmpty(range) || !range.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteAsync(ctx, 200, full, "video/mp2t");
+                return;
+            }
+
+            string spec = range["bytes=".Length..].Trim();
+            string[] parts = spec.Split('-');
+            int start = int.Parse(parts[0]);
+            int end = parts.Length > 1 && parts[1].Length > 0
+                ? int.Parse(parts[1])
+                : full.Length - 1;
+            end = Math.Min(end, full.Length - 1);
+            byte[] slice = full[start..(end + 1)];
+
+            on206?.Invoke();
+            try
+            {
+                ctx.Response.StatusCode = 206;
+                ctx.Response.ContentType = "video/mp2t";
+                ctx.Response.Headers["Content-Range"] = $"bytes {start}-{end}/{full.Length}";
+                ctx.Response.ContentLength64 = slice.Length;
+                await ctx.Response.OutputStream.WriteAsync(slice);
+                ctx.Response.Close();
+            }
+            catch (Exception)
+            {
+                try { ctx.Response.Abort(); } catch (Exception) { }
+            }
+        });
+    }
 
     public int Hits(string path) => _hits.GetValueOrDefault(path);
 
