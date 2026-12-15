@@ -870,6 +870,19 @@ internal static class Program
             Util.GuessName("https://example.com/videos/193039199_ld_7.ts.m3u8"),
             "默认名应剥掉地址里的 .ts");
 
+        bool badIvThrew = false;
+        try
+        {
+            PlaylistParser.Parse(
+                "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\",IV=0xZZ\n#EXTINF:4,\nseg.ts\n",
+                "https://example.com/");
+        }
+        catch (UserError)
+        {
+            badIvThrew = true;
+        }
+        Check(badIvThrew, "非法 IV 应报错而不是静默回退到序列 IV");
+
         return Task.CompletedTask;
     }
 

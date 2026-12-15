@@ -167,6 +167,13 @@ public sealed class Fetcher : IDisposable
             if (status < 200 || status >= 300)
                 throw new FetchException($"HTTP {status}", IsRetryableStatus(status));
 
+            if (range is { } r0 && (r0.Start > int.MaxValue || r0.End > int.MaxValue))
+                throw new FetchException("Range 偏移超出支持范围", false);
+
+            // 指定了 Range 时最多只需读到 End+1：服务器若忽略 Range 返回完整文件，
+            // 也不会把整个文件读进内存。
+            long readLimit = range is { } limit ? limit.End + 1 : long.MaxValue;
+
             var ms = new MemoryStream(range is { } hint ? (int)Math.Min(hint.Length, 1 << 24) : 1 << 16);
             var buffer = new byte[64 * 1024];
 
@@ -198,6 +205,8 @@ public sealed class Fetcher : IDisposable
 
                     if (_limiter is not null)
                         await _limiter.WaitAsync(n, ct).ConfigureAwait(false);
+
+                    if (ms.Length >= readLimit) break;
                 }
             }
 
@@ -206,8 +215,6 @@ public sealed class Fetcher : IDisposable
             // 服务器忽略了 Range，返回了完整内容：在本地切片
             if (range is { } rr && status == 200)
             {
-                if (rr.Start > int.MaxValue || rr.End > int.MaxValue)
-                    throw new FetchException("Range 偏移超出支持范围", false);
                 if (data.LongLength < rr.End + 1)
                     throw new FetchException("服务器忽略了 Range 请求，无法获取指定分片", false);
                 data = data[(int)rr.Start..(int)(rr.End + 1)];

@@ -59,6 +59,7 @@ public static class CommandLine
                 case "--live-max": o.LiveMax = ParseDouble(arg, Next()); break;
                 case "--keep-temp": o.KeepTemp = true; break;
                 case "--ignore-failed": o.IgnoreFailed = true; break;
+                case "--debug": o.Debug = true; break;
                 case "--remux":
                     o.Remux = Next();
                     if (o.Remux is not ("auto" or "always" or "never"))
@@ -128,6 +129,7 @@ m3u8dl 2.0.0 - HLS(m3u8) 下载器 (.NET 版)
       --remux <策略>       auto / always / never，默认 auto
       --keep-temp          保留临时分片目录
       --ignore-failed      允许有失败分片时强制合并
+      --debug              出错时输出完整堆栈（排障用）
       --base-url <URL>     本地 m3u8 使用相对地址时的基准地址
   -V, --version            显示版本
 

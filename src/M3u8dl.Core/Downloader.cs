@@ -79,7 +79,8 @@ public sealed class Downloader
         var failures = new List<(Part, string)>();
 
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(_ui.IsInteractive ? 250 : 2000));
-        Task reporter = ReportAsync(timer, stats, phase, ct);
+        using var reportCts = new CancellationTokenSource();
+        Task reporter = ReportAsync(timer, stats, phase, reportCts.Token);
 
         try
         {
@@ -110,9 +111,11 @@ public sealed class Downloader
         }
         finally
         {
+            reportCts.Cancel();   // 先让上报循环退出，再释放 timer
             timer.Dispose();
             try { await reporter.ConfigureAwait(false); }
             catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
             _ui.ProgressEnd();
         }
 
@@ -178,28 +181,19 @@ public sealed class Downloader
         try
         {
             if (_keys.TryGetValue(uri, out byte[]? cached)) return cached;
-        }
-        finally
-        {
-            _keyGate.Release();
-        }
 
-        byte[] raw = (await _fetcher.GetAsync(uri, null, ct).ConfigureAwait(false)).Data;
-        if (raw.Length < 16)
-            throw new UserError($"密钥长度异常（{raw.Length} 字节），无法解密");
-        byte[] key = raw[..16];
+            byte[] raw = (await _fetcher.GetAsync(uri, null, ct).ConfigureAwait(false)).Data;
+            if (raw.Length < 16)
+                throw new UserError($"密钥长度异常（{raw.Length} 字节），无法解密");
 
-        await _keyGate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
+            byte[] key = raw[..16];
             _keys[uri] = key;
+            return key;
         }
         finally
         {
             _keyGate.Release();
         }
-
-        return key;
     }
 
     private static byte[] SequenceIv(long sequence)

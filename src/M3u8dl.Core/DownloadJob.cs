@@ -14,13 +14,15 @@ public sealed class DownloadJob : IDisposable
     private readonly JobOptions _opt;
     private readonly IUiSink _ui;
     private readonly Fetcher _fetcher;
+    private readonly bool _ownsFetcher;
 
-    public DownloadJob(JobOptions opt, IUiSink ui)
+    public DownloadJob(JobOptions opt, IUiSink ui, Fetcher? fetcher = null)
     {
         opt.Validate();
         _opt = opt;
         _ui = ui;
-        _fetcher = new Fetcher(opt);
+        _fetcher = fetcher ?? new Fetcher(opt);
+        _ownsFetcher = fetcher is null;
     }
 
     public OutputPlan Plan(Playlist media, string baseUrl, string? output, bool outputExplicit)
@@ -181,11 +183,19 @@ public sealed class DownloadJob : IDisposable
         _ui.Line("        数据可能被加密或混淆，文件能生成但很可能无法正常播放。");
     }
 
-    public void Dispose() => _fetcher.Dispose();
+    public void Dispose()
+    {
+        if (_ownsFetcher) _fetcher.Dispose();
+    }
 
     private static string Fingerprint(IReadOnlyList<Part> parts)
         => Util.Sha1Hex(string.Join("\n", parts.Select(p =>
-            $"{p.FileKey}|{p.Url}|{(p.Range is { } r ? r.ToString() : "")}")));
+        {
+            string key = p.Key is { } k
+                ? $"{k.Method}:{k.Uri}:{(k.Iv is { } iv ? Convert.ToHexString(iv) : "")}"
+                : "";
+            return $"{p.FileKey}|{p.Url}|{(p.Range is { } r ? r.ToString() : "")}|{key}";
+        })));
 
     private static void TryDelete(string path)
     {

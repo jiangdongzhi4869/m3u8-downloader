@@ -26,6 +26,7 @@ public sealed class JobOptions
     public string Remux = "auto";
     public bool KeepTemp;
     public bool IgnoreFailed;
+    public bool Debug;
 
     /// <summary>把明显不合理的参数收敛到可用范围；无法收敛的抛 UserError。</summary>
     public void Validate()

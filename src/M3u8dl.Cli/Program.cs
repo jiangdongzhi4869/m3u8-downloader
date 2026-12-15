@@ -49,18 +49,20 @@ public static class App
         }
 
         var ui = new ConsoleSink();
+        string Detail(Exception e) => opt.Debug ? e.ToString() : e.Message;
+
         try
         {
             return await RunAsync(opt, ui);
         }
         catch (UserError e)
         {
-            ui.Error("\n错误: " + e.Message);
+            ui.Error("\n错误: " + Detail(e));
             return 2;
         }
         catch (FetchException e)
         {
-            ui.Error("\n下载失败: " + e.Message);
+            ui.Error("\n下载失败: " + Detail(e));
             return 3;
         }
         catch (OperationCanceledException)
@@ -70,12 +72,12 @@ public static class App
         }
         catch (HttpRequestException e)
         {
-            ui.Error("\n网络错误: " + e.Message);
+            ui.Error("\n网络错误: " + Detail(e));
             return 3;
         }
         catch (Exception e)
         {
-            ui.Error("\n错误: " + e.Message);
+            ui.Error("\n错误: " + Detail(e));
             return 2;
         }
     }
@@ -84,11 +86,14 @@ public static class App
     {
         using var fetcher = new Fetcher(opt);
         ui.Line("m3u8dl " + Version + " (.NET " + Environment.Version.Major + ")");
+        if (opt.Insecure)
+            ui.Line("  警告: --insecure 已关闭 HTTPS 证书校验，存在中间人风险。");
 
         PlaylistSource source = await PlaylistLoader.LoadRootAsync(
             fetcher, opt.Url, opt.BaseUrl, Interrupt.Token);
         PlaylistLoader.EnsureFetchable(source.Playlist);
         Playlist playlist = source.Playlist;
+        string? variantUrl = null;
 
         if (playlist.IsMaster)
         {
@@ -96,6 +101,7 @@ public static class App
             if (opt.Info) return 0;
 
             Variant variant = PlaylistParser.PickVariant(playlist.Variants, opt.Quality);
+            variantUrl = variant.Url;
             ui.Line("  已选择: " + DescribeVariant(variant));
 
             if (!string.IsNullOrEmpty(variant.AudioGroup) &&
@@ -123,10 +129,10 @@ public static class App
         bool outputExplicit = !string.IsNullOrWhiteSpace(opt.Output) &&
                               Path.GetExtension(opt.Output).Length > 0;
 
-        using var job = new DownloadJob(opt, ui);
+        using var job = new DownloadJob(opt, ui, fetcher);
 
         if (opt.Live && !playlist.Ended)
-            return await RunLiveAsync(opt, ui, job, playlist, source.BaseUrl, outputExplicit, fetcher);
+            return await RunLiveAsync(opt, ui, job, playlist, source.BaseUrl, outputExplicit, fetcher, variantUrl);
 
         await job.RunAsync(playlist, source.BaseUrl, opt.Output, outputExplicit, Interrupt.Token);
         return 0;
@@ -134,7 +140,7 @@ public static class App
 
     private static async Task<int> RunLiveAsync(
         JobOptions opt, IUiSink ui, DownloadJob job, Playlist playlist,
-        string baseUrl, bool outputExplicit, Fetcher fetcher)
+        string baseUrl, bool outputExplicit, Fetcher fetcher, string? variantUrl)
     {
         OutputPlan plan = job.Plan(playlist, baseUrl, opt.Output, outputExplicit);
         job.AnnouncePlan(plan);
@@ -178,7 +184,14 @@ public static class App
 
                 if (current.IsMaster)
                 {
-                    Variant variant = PlaylistParser.PickVariant(current.Variants, null);
+                    Variant variant = PlaylistParser.PickVariant(current.Variants, opt.Quality);
+                    if (variantUrl is not null &&
+                        !string.Equals(variant.Url, variantUrl, StringComparison.Ordinal))
+                    {
+                        ui.Line("  直播源清晰度发生变化，已停止录制以免合并错误内容");
+                        break;
+                    }
+                    variantUrl ??= variant.Url;
                     current = (await PlaylistLoader.LoadVariantAsync(fetcher, variant, Interrupt.Token)).Playlist;
                 }
 

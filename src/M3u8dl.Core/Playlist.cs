@@ -341,24 +341,27 @@ public static class PlaylistParser
         return result;
     }
 
-    private static byte[]? ParseIv(string value)
+    private static byte[] ParseIv(string value)
     {
         string v = value.Trim();
         if (v.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) v = v[2..];
-        if (v.Length == 0 || v.Length % 2 != 0) return null;
+        if (v.Length == 0 || v.Length % 2 != 0)
+            throw new UserError($"无效的加密 IV: {value}");
 
         try
         {
             byte[] raw = Convert.FromHexString(v);
+            if (raw.Length > 16)
+                throw new UserError($"加密 IV 超过 16 字节: {value}");
             if (raw.Length == 16) return raw;
-            if (raw.Length > 16) return null;
+
             var iv = new byte[16];
             Buffer.BlockCopy(raw, 0, iv, 16 - raw.Length, raw.Length);
             return iv;
         }
         catch (FormatException)
         {
-            return null;
+            throw new UserError($"无效的加密 IV: {value}");
         }
     }
 
