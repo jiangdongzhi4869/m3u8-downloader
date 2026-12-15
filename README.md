@@ -75,3 +75,7 @@ dotnet run -c Release --project tests/M3u8dl.Tests/M3u8dl.Tests.csproj
 - **单一流水线**：`DownloadJob` 负责输出规划、续传指纹、下载、合并、转封装、清理；界面只负责输入与展示。
 - **输出策略集中**：`OutputPlanner` 统一决定最终扩展名、合并中间文件与是否转封装。
 - **可测**：核心层不依赖 WinForms / Console，测试工程直接驱动整套管线。
+
+## 许可协议
+
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 授权：允许个人及非商业用途使用、修改和分发；**禁止商业用途**，商业使用需另行获得授权。
