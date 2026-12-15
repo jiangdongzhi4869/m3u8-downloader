@@ -27,6 +27,7 @@ internal static class Program
             ("AES-128 解密", AesEncrypted),
             ("AES 密钥轮换", KeyRotation),
             ("AES 序列 IV", SequenceIv),
+            ("密钥内容轮换", KeyContentRotation),
             ("PNG 包裹 PES 拆包", PngPesExtraction),
             ("PNG 包裹 PES 端到端", PngPesPlaylist),
             ("解码健康检查", ValidationDetectsGarbage),
@@ -120,6 +121,57 @@ internal static class Program
         JobResult result = await DownloadAsync(server.BaseUrl + "/enc/index.m3u8", outPath);
 
         Equal("hello-AES-128!!", await File.ReadAllTextAsync(result.FinalPath), "解密内容");
+    }
+
+    private static async Task KeyContentRotation()
+    {
+        await using var server = new TestServer();
+        byte[] key1 = Enumerable.Repeat((byte)0x44, 16).ToArray();
+        byte[] key2 = Enumerable.Repeat((byte)0x55, 16).ToArray();
+        byte[] iv = Enumerable.Range(1, 16).Select(i => (byte)i).ToArray();
+
+        byte[] currentKey = key1;
+        byte[] currentCipher = Encrypt(Encoding.UTF8.GetBytes("ONE"), key1, iv);
+
+        server.MapText("/keycontent/index.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" +
+            $"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{Convert.ToHexString(iv)}\n" +
+            "#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n");
+        server.Map("/keycontent/key.bin", ctx =>
+            TestServer.WriteAsync(ctx, 200, currentKey, "application/octet-stream"));
+        server.Map("/keycontent/seg0.ts", ctx =>
+            TestServer.WriteAsync(ctx, 200, currentCipher, "video/mp2t"));
+
+        string dir = NewDir("keycontent");
+        string outPath = Path.Combine(dir, "video.ts");
+        var opt = new JobOptions
+        {
+            Url = server.BaseUrl + "/keycontent/index.m3u8",
+            Concurrency = 1,
+            Retries = 0,
+            Timeout = 5,
+            KeepTemp = true,
+        };
+
+        using (var fetcher = new Fetcher(opt))
+        {
+            PlaylistSource source = await PlaylistLoader.LoadRootAsync(fetcher, opt.Url, null, CancellationToken.None);
+            using var job = new DownloadJob(opt, new NullSink());
+            JobResult r = await job.RunAsync(source.Playlist, source.BaseUrl, outPath, true, CancellationToken.None);
+            Equal("ONE", await File.ReadAllTextAsync(r.FinalPath), "第一次解密");
+        }
+
+        // 同一个密钥 URI，内容轮换；只靠 URI/IV 的旧指纹发现不了
+        currentKey = key2;
+        currentCipher = Encrypt(Encoding.UTF8.GetBytes("TWO"), key2, iv);
+
+        using (var fetcher = new Fetcher(opt))
+        {
+            PlaylistSource source = await PlaylistLoader.LoadRootAsync(fetcher, opt.Url, null, CancellationToken.None);
+            using var job = new DownloadJob(opt, new NullSink());
+            JobResult r = await job.RunAsync(source.Playlist, source.BaseUrl, outPath, true, CancellationToken.None);
+            Equal("TWO", await File.ReadAllTextAsync(r.FinalPath), "密钥内容轮换后应重新下载");
+        }
     }
 
     private static async Task PngPesExtraction()

@@ -34,13 +34,13 @@ public sealed class DownloadJob : IDisposable
         if (plan.Notice is not null) _ui.Line("  " + plan.Notice);
     }
 
-    /// <summary>建临时目录、校验续传指纹。列表变了就清空旧分片，避免拼出错误文件。</summary>
-    public void PrepareResume(IReadOnlyList<Part> parts, OutputPlan plan)
+    /// <summary>建临时目录、校验续传指纹（含密钥内容）。列表或密钥变了就清空旧分片，避免拼出错误文件。</summary>
+    public async Task PrepareResumeAsync(IReadOnlyList<Part> parts, OutputPlan plan, CancellationToken ct)
     {
         Directory.CreateDirectory(plan.TempDir);
 
         string metaPath = Path.Combine(plan.TempDir, "fingerprint.txt");
-        string fingerprint = Fingerprint(parts);
+        string fingerprint = Fingerprint(parts) + await KeyFingerprintAsync(parts, ct).ConfigureAwait(false);
 
         if (File.Exists(metaPath))
         {
@@ -58,6 +58,28 @@ public sealed class DownloadJob : IDisposable
         File.WriteAllText(metaPath, fingerprint, new UTF8Encoding(false));
     }
 
+    /// <summary>拉取所有密钥并计算内容指纹：即使密钥 URI/IV 不变、内容轮换也能发现。</summary>
+    private async Task<string> KeyFingerprintAsync(IReadOnlyList<Part> parts, CancellationToken ct)
+    {
+        var uris = parts
+            .Where(p => p.Key is not null)
+            .Select(p => p.Key!.Uri)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(u => u, StringComparer.Ordinal)
+            .ToList();
+
+        if (uris.Count == 0) return "";
+
+        var sb = new StringBuilder();
+        foreach (string uri in uris)
+        {
+            byte[] raw = (await _fetcher.GetAsync(uri, null, ct).ConfigureAwait(false)).Data;
+            byte[] key = raw.Length >= 16 ? raw[..16] : raw;
+            sb.Append('\n').Append(uri).Append('|').Append(Util.Sha1Hex(Convert.ToHexString(key)));
+        }
+        return sb.ToString();
+    }
+
     public Task DownloadPartsAsync(IReadOnlyList<Part> parts, string tmpDir, CancellationToken ct)
         => new Downloader(_opt, _fetcher, _ui).DownloadAsync(parts, tmpDir, ct);
 
@@ -66,7 +88,7 @@ public sealed class DownloadJob : IDisposable
     {
         OutputPlan plan = Plan(media, baseUrl, output, outputExplicit);
         AnnouncePlan(plan);
-        PrepareResume(media.Parts, plan);
+        await PrepareResumeAsync(media.Parts, plan, ct).ConfigureAwait(false);
 
         var stopwatch = Stopwatch.StartNew();
         await DownloadPartsAsync(media.Parts, plan.TempDir, ct).ConfigureAwait(false);

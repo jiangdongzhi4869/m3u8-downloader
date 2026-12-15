@@ -144,7 +144,7 @@ public static class App
     {
         OutputPlan plan = job.Plan(playlist, baseUrl, opt.Output, outputExplicit);
         job.AnnouncePlan(plan);
-        job.PrepareResume(playlist.Parts, plan);
+        await job.PrepareResumeAsync(playlist.Parts, plan, Interrupt.Token);
 
         var allParts = new List<Part>(playlist.Parts);
         var seen = new HashSet<string>(playlist.Parts.Select(p => p.FileKey));
